@@ -1,0 +1,15 @@
+FILE_NAME=FILE_NAME=Отчет департамента Безопасности за Июль-Август
+
+MONTH=July
+
+FILE1_PATH=T:/Internal Security/Reporting to  AS/Report.xlsx
+
+FILE1_TITLE=•   Внутренняя безопасность
+
+FILE2_PATH=T:/Economic Security/Reporting to  AS/Report_ ES.xlsx
+
+FILE2_TITLE=•   Экономическая безопасность
+
+FILE3_PATH=C:\Users\irstepanyan\Desktop\Reporting\report-sofi\newExel\output\Result_rep.xlsx
+
+FILE3_TITLE=•   Информационная Безопасность
