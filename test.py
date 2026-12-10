@@ -7,7 +7,7 @@ from typing import Dict, Iterable, List, Optional, Union
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
@@ -17,6 +17,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from period import MONTHS_EN, MONTHS_RU, load_period
 from service_checks import load_incidents
 
 
@@ -312,50 +313,71 @@ def add_word_summary_table(document: Document, source: str) -> None:
     Then one row per incident: dates (created - completed) and the description (Outcome).
     """
     incidents = SERVICE_INCIDENTS.get(source)
-    extra_rows = len(incidents) if incidents else 0
 
-    summary_table = document.add_table(rows=2 + extra_rows, cols=3)
+    if incidents is None:
+        # No service checks for this block: the original empty 3x2 table.
+        summary_table = document.add_table(rows=2, cols=3)
+        summary_table.style = "Table Grid"
+        summary_table.autofit = True
+        summary_table.cell(0, 1).text = "Количество"
+        summary_table.cell(1, 0).text = get_summary_row_name(source)
+        document.add_paragraph()
+        return
+
+    # Row 0: "Количество" and, in the cell to its right, the number of incidents.
+    # Then one row per incident: dates (created - completed) and the description.
+    summary_table = document.add_table(rows=1 + len(incidents), cols=3)
     summary_table.style = "Table Grid"
     summary_table.autofit = True
 
+    summary_table.cell(0, 0).text = get_summary_row_name(source)
     summary_table.cell(0, 1).text = "Количество"
-    summary_table.cell(1, 0).text = get_summary_row_name(source)
+    summary_table.cell(0, 2).text = str(len(incidents))
 
-    if incidents is not None:
-        summary_table.cell(1, 1).text = str(len(incidents))
-        for offset, incident in enumerate(incidents, start=2):
-            summary_table.cell(offset, 0).text = incident["dates"]
-            merged = summary_table.cell(offset, 1).merge(summary_table.cell(offset, 2))
-            merged.text = incident["description"]
+    for offset, incident in enumerate(incidents, start=1):
+        summary_table.cell(offset, 0).text = incident["dates"]
+        merged = summary_table.cell(offset, 1).merge(summary_table.cell(offset, 2))
+        merged.text = incident["description"]
     document.add_paragraph()
 
 
 def build_pdf_summary_table(source: str, available_width: float, header_style: ParagraphStyle, cell_style: ParagraphStyle) -> Table:
     """Build the empty 3-column, 2-row PDF table required after each department."""
     incidents = SERVICE_INCIDENTS.get(source)
-    count_text = str(len(incidents)) if incidents is not None else ""
 
-    pdf_rows = [
-        [
-            Paragraph("", cell_style),
-            Paragraph("Количество", header_style),
-            Paragraph("", cell_style),
-        ],
-        [
-            Paragraph(get_summary_row_name(source), cell_style),
-            Paragraph(count_text, cell_style),
-            Paragraph("", cell_style),
-        ],
-    ]
-    # One row per incident: dates in the first cell, description spanning the other two.
-    for incident in incidents or []:
-        pdf_rows.append(
+    if incidents is None:
+        # No service checks for this block: the original empty 3x2 table.
+        pdf_rows = [
             [
-                Paragraph(incident["dates"], cell_style),
-                Paragraph(incident["description"], cell_style),
-                "",
+                Paragraph("", cell_style),
+                Paragraph("Количество", header_style),
+                Paragraph("", cell_style),
+            ],
+            [
+                Paragraph(get_summary_row_name(source), cell_style),
+                Paragraph("", cell_style),
+                Paragraph("", cell_style),
+            ],
+        ]
+    else:
+        # Row 0: "Количество" with the number of incidents in the cell to its right.
+        pdf_rows = [
+            [
+                Paragraph(get_summary_row_name(source), cell_style),
+                Paragraph("Количество", header_style),
+                Paragraph(str(len(incidents)), cell_style),
             ]
-        )
+        ]
+        # One row per incident: dates in the first cell, description spanning the other two.
+        for incident in incidents:
+            pdf_rows.append(
+                [
+                    Paragraph(incident["dates"], cell_style),
+                    Paragraph(incident["description"], cell_style),
+                    "",
+                ]
+            )
+    span_from = 1 if incidents is not None else len(pdf_rows)
 
     pdf_table = Table(
         pdf_rows,
@@ -377,7 +399,7 @@ def build_pdf_summary_table(source: str, available_width: float, header_style: P
                 ("TOPPADDING", (0, 0), (-1, -1), 3),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
             ]
-            + [("SPAN", (1, row), (2, row)) for row in range(2, len(pdf_rows))]
+            + [("SPAN", (1, row), (2, row)) for row in range(span_from, len(pdf_rows))]
         )
     )
     return pdf_table
@@ -571,6 +593,37 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
     print("\nPDF created:", PDF_OUTPUT_FILE)
 
 
+DATABASE_FILE = OUTPUT_DIR / "database.xlsx"
+
+
+def update_database(all_tables: List[Dict[str, object]], month: int) -> None:
+    """Add or replace this month's sheet (e.g. '08_Август') in output/database.xlsx for analyze.py."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    sheet_title = f"{month:02d}_{MONTHS_RU[month - 1]}"
+
+    if DATABASE_FILE.exists():
+        workbook = load_workbook(DATABASE_FILE)
+    else:
+        workbook = Workbook()
+        workbook.remove(workbook.active)
+    if sheet_title in workbook.sheetnames:
+        del workbook[sheet_title]
+    sheet = workbook.create_sheet(sheet_title)
+
+    for source, tables in tables_by_source(all_tables).items():
+        sheet.append([FILE_TITLES.get(source, source).lstrip("• \t").strip()])  # department title row
+        for table in tables:
+            sheet.append(list(table["headers"]))
+            for row in table["rows"]:
+                sheet.append(list(row))
+            sheet.append([])
+        sheet.append([])
+
+    workbook._sheets.sort(key=lambda s: s.title)  # keep the months in order
+    workbook.save(DATABASE_FILE)
+    print("Database updated:", DATABASE_FILE, "->", sheet_title)
+
+
 def main() -> None:
     global REPORT_TITLE, SHEET_NAME, FILE_TITLES, EXCEL_FILES, SERVICE_INCIDENTS
 
@@ -580,8 +633,18 @@ def main() -> None:
     FILE_TITLES = dict(config["file_titles"])
     EXCEL_FILES = list(config["excel_files"])
 
+    # One period for the whole report (conf.txt: PERIOD_MODE / DATE_FROM / DATE_TO ...).
+    period = load_period(config["raw"])
+    if period.mode == "month":
+        SHEET_NAME = MONTHS_EN[period.month - 1].capitalize()
+    print("Report period:", period.describe(), f"({period.mode})")
+    if period.mode != "month":
+        print(f"NOTE: Report.xlsx and Report_ES.xlsx are read from the monthly sheet '{SHEET_NAME}' "
+              f"(MONTH in conf.txt); the Information Security data and the service checks "
+              f"follow the whole period.")
+
     # Incidents for the final tables of the Internal / Information Security blocks.
-    SERVICE_INCIDENTS = load_incidents(config["raw"], SHEET_NAME, SERVICE_CHECK_SHEETS) or {}
+    SERVICE_INCIDENTS = load_incidents(config["raw"], period, SERVICE_CHECK_SHEETS) or {}
 
     all_tables: List[Dict[str, object]] = []
     for file_path in find_excel_files():
@@ -591,6 +654,11 @@ def main() -> None:
     create_word(all_tables)
     create_pdf(all_tables)
 
+    # database.xlsx keeps one sheet per month for analyze.py, so only single-month runs update it.
+    if period.mode == "month":
+        update_database(all_tables, period.month)
+
 
 if __name__ == "__main__":
     main()
+    
