@@ -16,3 +16,7 @@ FILE3_TITLE=•   Информационная Безопасность
 
 SERVICE_CHECKS_PATH=T:/Security/Ծառայողական ստուգումներ.xlsx
 YEAR=2026
+
+SERVICE_MODE=range     (or year)
+SERVICE_START=2
+SERVICE_END=4
