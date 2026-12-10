@@ -7,10 +7,8 @@ from typing import Dict, Iterable, List, Optional, Union
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches
-
-from openpyxl import Workbook, load_workbook
+from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
-
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
@@ -19,30 +17,28 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from service_checks import load_incidents
+
 
 CONFIG_FILE = Path("conf.txt")
 OUTPUT_DIR = Path("output")
-
 WORD_OUTPUT_FILE = OUTPUT_DIR / "report.docx"
 PDF_OUTPUT_FILE = OUTPUT_DIR / "report.pdf"
-DATABASE_FILE = OUTPUT_DIR / "database.xlsx"
-
-MONTHS = [
-    "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December"
-]
-
-MONTHS_RU = [
-    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
-    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"
-]
-
 INCLUDE_SUMMARY_TABLES = True
- 
+
 REPORT_TITLE = ""
 SHEET_NAME = ""
 FILE_TITLES: Dict[str, str] = {}
 EXCEL_FILES: List[Path] = []
+
+# Report file -> sheet name in the "Ծառայողական ստուգումներ" workbook.
+# Only these two blocks get incidents in their final table.
+SERVICE_CHECK_SHEETS: Dict[str, str] = {
+    "Report.xlsx": "Internal Security",
+    "Result_rep.xlsx": "Information Security",
+}
+# Filled in main(): {report file name: [{"dates": ..., "description": ...}, ...]}
+SERVICE_INCIDENTS: Dict[str, List[Dict[str, str]]] = {}
 
 # Edit these values by hand when the first cell in the final 3x2 table
 # should be different for a specific Excel file.
@@ -82,7 +78,6 @@ def read_config(filename: Union[Path, str] = CONFIG_FILE) -> Dict[str, object]:
 
     title = raw_config.get("FILE_NAME", "Report")
     sheet_name = normalize_sheet_name(raw_config.get("MONTH", ""))
-
     if not sheet_name:
         raise ValueError("MONTH is missing in conf.txt")
 
@@ -107,6 +102,7 @@ def read_config(filename: Union[Path, str] = CONFIG_FILE) -> Dict[str, object]:
         "sheet_name": sheet_name,
         "excel_files": files,
         "file_titles": file_titles,
+        "raw": raw_config,
     }
 
 
@@ -184,10 +180,7 @@ def is_nonempty_row(row: Iterable[object]) -> bool:
 
 def select_sheet(workbook, file_name: str):
     """Use the only visible sheet, or the configured month sheet when there are many."""
-    visible_sheets = [
-        sheet for sheet in workbook.worksheets
-        if sheet.sheet_state == "visible"
-    ]
+    visible_sheets = [sheet for sheet in workbook.worksheets if sheet.sheet_state == "visible"]
 
     if len(visible_sheets) == 1:
         return visible_sheets[0]
@@ -195,8 +188,7 @@ def select_sheet(workbook, file_name: str):
     if SHEET_NAME not in workbook.sheetnames:
         available_sheets = ", ".join(sheet.title for sheet in visible_sheets)
         raise ValueError(
-            f"Sheet '{SHEET_NAME}' not found in {file_name}. "
-            f"Available visible sheets: {available_sheets}"
+            f"Sheet '{SHEET_NAME}' not found in {file_name}. Available visible sheets: {available_sheets}"
         )
 
     sheet = workbook[SHEET_NAME]
@@ -223,14 +215,12 @@ def read_excel_file(file_path: Union[Path, str]) -> List[Dict[str, object]]:
     sheet_name = sheet.title
 
     print("Sheet:", sheet_name)
-
     blocks = []
     current = []
     current_start_row = 0
 
     for row_index in range(1, sheet.max_row + 1):
         row = visible_row_values(sheet, row_index)
-
         if is_nonempty_row(row):
             if not current:
                 current_start_row = row_index
@@ -246,20 +236,12 @@ def read_excel_file(file_path: Union[Path, str]) -> List[Dict[str, object]]:
 
     for start_row, end_row, block in blocks:
         if len(block) < 2:
-            print(
-                "Small block skipped:",
-                file_path.name,
-                "/",
-                sheet_name,
-                f"rows {start_row}-{end_row}"
-            )
+            print("Small block skipped:", file_path.name, "/", sheet_name, f"rows {start_row}-{end_row}")
             continue
 
         headers = list(block[0])
 
-        while headers and (
-            headers[-1] is None or str(headers[-1]).strip() == ""
-        ):
+        while headers and (headers[-1] is None or str(headers[-1]).strip() == ""):
             headers.pop()
 
         column_count = len(headers)
@@ -269,43 +251,24 @@ def read_excel_file(file_path: Union[Path, str]) -> List[Dict[str, object]]:
             data.append(list(row[:column_count]))
 
         if not has_meaningful_table_data(headers, data):
-            print(
-                "Blank table skipped:",
-                file_path.name,
-                "/",
-                sheet_name,
-                f"rows {start_row}-{end_row}"
-            )
+            print("Blank table skipped:", file_path.name, "/", sheet_name, f"rows {start_row}-{end_row}")
             continue
 
         signature = table_signature(headers, data)
-
         if signature in seen_tables:
-            print(
-                "Duplicate table skipped:",
-                file_path.name,
-                "/",
-                sheet_name,
-                f"rows {start_row}-{end_row}"
-            )
+            print("Duplicate table skipped:", file_path.name, "/", sheet_name, f"rows {start_row}-{end_row}")
             continue
-
         seen_tables.add(signature)
 
-        print(
-            "Table read:",
-            file_path.name,
-            "/",
-            sheet_name,
-            f"rows {start_row}-{end_row}"
+        print("Table read:", file_path.name, "/", sheet_name, f"rows {start_row}-{end_row}")
+        tables.append(
+            {
+                "source": file_path.name,
+                "sheet": sheet_name,
+                "headers": headers,
+                "rows": data,
+            }
         )
-
-        tables.append({
-            "source": file_path.name,
-            "sheet": sheet_name,
-            "headers": headers,
-            "rows": data,
-        })
 
     return tables
 
@@ -315,103 +278,26 @@ def safe_text(value: object) -> str:
     return "" if value is None else str(value)
 
 
-def tables_by_source(
-    all_tables: Iterable[Dict[str, object]]
-) -> OrderedDict[str, List[Dict[str, object]]]:
-
+def tables_by_source(all_tables: Iterable[Dict[str, object]]) -> OrderedDict[str, List[Dict[str, object]]]:
     grouped: OrderedDict[str, List[Dict[str, object]]] = OrderedDict()
-
     for table in all_tables:
         source = safe_text(table.get("source"))
         grouped.setdefault(source, []).append(table)
-
     return grouped
 
 
-# ---------------------------------------------------------
-# DATABASE EXPORT
-# ---------------------------------------------------------
-
-def update_database(all_tables: List[Dict[str, object]]) -> None:
-    """Add or replace this month's sheet in output/database.xlsx."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    if SHEET_NAME not in MONTHS:
-        raise ValueError(
-            f"Invalid month '{SHEET_NAME}'. "
-            f"Expected one of: {', '.join(MONTHS)}"
-        )
-
-    idx = MONTHS.index(SHEET_NAME)
-    sheet_title = f"{idx + 1:02d}_{MONTHS_RU[idx]}"
-
-    if DATABASE_FILE.exists():
-        wb = load_workbook(DATABASE_FILE)
-    else:
-        wb = Workbook()
-        wb.remove(wb.active)
-
-    if sheet_title in wb.sheetnames:
-        del wb[sheet_title]
-
-    ws = wb.create_sheet(sheet_title)
-
-    for source, tables in tables_by_source(all_tables).items():
-        department_title = FILE_TITLES.get(
-            source, source
-        ).lstrip("• \t").strip()
-
-        # Department title row
-        ws.append([department_title])
-
-        for table in tables:
-            # Table headers
-            ws.append(list(table["headers"]))
-
-            # Table data
-            for row in table["rows"]:
-                ws.append(list(row))
-
-            # Empty row between tables
-            ws.append([])
-
-        # Empty row between departments
-        ws.append([])
-
-    # Keep months in calendar order.
-    wb._sheets.sort(key=lambda sheet: sheet.title)
-
-    wb.save(DATABASE_FILE)
-
-    print("Database updated:", DATABASE_FILE, "->", sheet_title)
-
-
-def estimate_column_widths(
-    headers: List[object],
-    rows: List[List[object]],
-    max_total: float
-) -> List[float]:
-
+def estimate_column_widths(headers: List[object], rows: List[List[object]], max_total: float) -> List[float]:
     """Calculate stable, readable table column widths."""
     column_count = max(1, len(headers))
     weights = []
 
     for column_index in range(column_count):
         values = [safe_text(headers[column_index])]
-        values.extend(
-            safe_text(row[column_index])
-            if column_index < len(row) else ""
-            for row in rows
-        )
-
+        values.extend(safe_text(row[column_index]) if column_index < len(row) else "" for row in rows)
         weights.append(max(8, min(40, max(len(value) for value in values))))
 
     total_weight = sum(weights) or column_count
-
-    return [
-        max_total * weight / total_weight
-        for weight in weights
-    ]
+    return [max_total * weight / total_weight for weight in weights]
 
 
 def get_summary_row_name(source: str) -> str:
@@ -420,25 +306,35 @@ def get_summary_row_name(source: str) -> str:
 
 
 def add_word_summary_table(document: Document, source: str) -> None:
-    """Add the empty 3-column, 2-row table required after each department."""
-    summary_table = document.add_table(rows=2, cols=3)
+    """
+    Add the 3-column table after each department.
+    Row 1: "Количество"; row 2: the number of incidents (when service checks are loaded).
+    Then one row per incident: dates (created - completed) and the description (Outcome).
+    """
+    incidents = SERVICE_INCIDENTS.get(source)
+    extra_rows = len(incidents) if incidents else 0
+
+    summary_table = document.add_table(rows=2 + extra_rows, cols=3)
     summary_table.style = "Table Grid"
     summary_table.autofit = True
 
     summary_table.cell(0, 1).text = "Количество"
     summary_table.cell(1, 0).text = get_summary_row_name(source)
 
+    if incidents is not None:
+        summary_table.cell(1, 1).text = str(len(incidents))
+        for offset, incident in enumerate(incidents, start=2):
+            summary_table.cell(offset, 0).text = incident["dates"]
+            merged = summary_table.cell(offset, 1).merge(summary_table.cell(offset, 2))
+            merged.text = incident["description"]
     document.add_paragraph()
 
 
-def build_pdf_summary_table(
-    source: str,
-    available_width: float,
-    header_style: ParagraphStyle,
-    cell_style: ParagraphStyle
-) -> Table:
-
+def build_pdf_summary_table(source: str, available_width: float, header_style: ParagraphStyle, cell_style: ParagraphStyle) -> Table:
     """Build the empty 3-column, 2-row PDF table required after each department."""
+    incidents = SERVICE_INCIDENTS.get(source)
+    count_text = str(len(incidents)) if incidents is not None else ""
+
     pdf_rows = [
         [
             Paragraph("", cell_style),
@@ -447,10 +343,19 @@ def build_pdf_summary_table(
         ],
         [
             Paragraph(get_summary_row_name(source), cell_style),
-            Paragraph("", cell_style),
+            Paragraph(count_text, cell_style),
             Paragraph("", cell_style),
         ],
     ]
+    # One row per incident: dates in the first cell, description spanning the other two.
+    for incident in incidents or []:
+        pdf_rows.append(
+            [
+                Paragraph(incident["dates"], cell_style),
+                Paragraph(incident["description"], cell_style),
+                "",
+            ]
+        )
 
     pdf_table = Table(
         pdf_rows,
@@ -459,21 +364,22 @@ def build_pdf_summary_table(
         splitByRow=True,
         hAlign="LEFT",
     )
-
     pdf_table.setStyle(
-        TableStyle([
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-            ("FONTNAME", (0, 0), (-1, -1), "ReportFont"),
-            ("FONTNAME", (1, 0), (1, 0), "ReportFont-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 8),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ])
+        TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+                ("FONTNAME", (0, 0), (-1, -1), "ReportFont"),
+                ("FONTNAME", (1, 0), (1, 0), "ReportFont-Bold"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+            + [("SPAN", (1, row), (2, row)) for row in range(2, len(pdf_rows))]
+        )
     )
-
     return pdf_table
 
 
@@ -483,7 +389,6 @@ def create_word(all_tables: List[Dict[str, object]]) -> None:
 
     document = Document()
     section = document.sections[0]
-
     section.left_margin = Inches(0.5)
     section.right_margin = Inches(0.5)
 
@@ -504,23 +409,15 @@ def create_word(all_tables: List[Dict[str, object]]) -> None:
             word_table.autofit = True
 
             header_cells = word_table.rows[0].cells
-
             for index in range(column_count):
                 paragraph = header_cells[index].paragraphs[0]
-                run = paragraph.add_run(
-                    safe_text(headers[index])
-                    if index < len(headers) else ""
-                )
+                run = paragraph.add_run(safe_text(headers[index]) if index < len(headers) else "")
                 run.bold = True
 
             for row in rows:
                 cells = word_table.add_row().cells
-
                 for index in range(column_count):
-                    cells[index].text = (
-                        safe_text(row[index])
-                        if index < len(row) else ""
-                    )
+                    cells[index].text = safe_text(row[index]) if index < len(row) else ""
 
             document.add_paragraph()
 
@@ -528,7 +425,6 @@ def create_word(all_tables: List[Dict[str, object]]) -> None:
             add_word_summary_table(document, source)
 
     document.save(WORD_OUTPUT_FILE)
-
     print("\nWord created:", WORD_OUTPUT_FILE)
 
 
@@ -536,41 +432,39 @@ def find_font_file(candidates: Iterable[Path]) -> Optional[Path]:
     for candidate in candidates:
         if candidate.exists():
             return candidate
-
     return None
 
 
 def register_unicode_fonts() -> tuple[str, str]:
     """Register a TrueType font with Cyrillic support for ReportLab."""
-    regular_font = find_font_file([
-        Path("C:/Windows/Fonts/arial.ttf"),
-        Path("/Library/Fonts/Arial.ttf"),
-        Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ])
-
-    bold_font = find_font_file([
-        Path("C:/Windows/Fonts/arialbd.ttf"),
-        Path("/Library/Fonts/Arial Bold.ttf"),
-        Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-    ])
+    regular_font = find_font_file(
+        [
+            Path("C:/Windows/Fonts/arial.ttf"),
+            Path("/Library/Fonts/Arial.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]
+    )
+    bold_font = find_font_file(
+        [
+            Path("C:/Windows/Fonts/arialbd.ttf"),
+            Path("/Library/Fonts/Arial Bold.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ]
+    )
 
     if regular_font is None or bold_font is None:
-        raise FileNotFoundError(
-            "No Unicode TrueType font found for PDF generation."
-        )
+        raise FileNotFoundError("No Unicode TrueType font found for PDF generation.")
 
     pdfmetrics.registerFont(TTFont("ReportFont", str(regular_font)))
     pdfmetrics.registerFont(TTFont("ReportFont-Bold", str(bold_font)))
-
     return "ReportFont", "ReportFont-Bold"
 
 
 def create_pdf(all_tables: List[Dict[str, object]]) -> None:
     """Create report.pdf from the shared all_tables data."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
     normal_font, bold_font = register_unicode_fonts()
 
     document = SimpleDocTemplate(
@@ -583,7 +477,6 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
     )
 
     styles = getSampleStyleSheet()
-
     cell_style = ParagraphStyle(
         "CellStyle",
         parent=styles["BodyText"],
@@ -592,13 +485,11 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
         leading=10,
         wordWrap="CJK",
     )
-
     header_cell_style = ParagraphStyle(
         "HeaderCellStyle",
         parent=cell_style,
         fontName=bold_font,
     )
-
     report_title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Heading1"],
@@ -608,7 +499,6 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
         alignment=TA_CENTER,
         spaceAfter=18,
     )
-
     file_title_style = ParagraphStyle(
         "FileTitleStyle",
         parent=styles["Heading2"],
@@ -620,17 +510,10 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
     )
 
     content = [Paragraph(REPORT_TITLE, report_title_style)]
-
-    available_width = (
-        landscape(A4)[0]
-        - document.leftMargin
-        - document.rightMargin
-    )
+    available_width = landscape(A4)[0] - document.leftMargin - document.rightMargin
 
     for source, tables in tables_by_source(all_tables).items():
-        content.append(
-            Paragraph(FILE_TITLES.get(source, source), file_title_style)
-        )
+        content.append(Paragraph(FILE_TITLES.get(source, source), file_title_style))
 
         for table_data in tables:
             headers = list(table_data.get("headers", []))
@@ -639,29 +522,20 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
 
             pdf_rows = [
                 [
-                    Paragraph(
-                        safe_text(headers[index])
-                        if index < len(headers) else "",
-                        header_cell_style
-                    )
+                    Paragraph(safe_text(headers[index]) if index < len(headers) else "", header_cell_style)
                     for index in range(column_count)
                 ]
             ]
 
             for row in rows:
-                pdf_rows.append([
-                    Paragraph(
-                        safe_text(row[index])
-                        if index < len(row) else "",
-                        cell_style
-                    )
-                    for index in range(column_count)
-                ])
+                pdf_rows.append(
+                    [
+                        Paragraph(safe_text(row[index]) if index < len(row) else "", cell_style)
+                        for index in range(column_count)
+                    ]
+                )
 
-            column_widths = estimate_column_widths(
-                headers, rows, available_width
-            )
-
+            column_widths = estimate_column_widths(headers, rows, available_width)
             pdf_table = Table(
                 pdf_rows,
                 colWidths=column_widths,
@@ -669,63 +543,53 @@ def create_pdf(all_tables: List[Dict[str, object]]) -> None:
                 splitByRow=True,
                 hAlign="LEFT",
             )
-
             pdf_table.setStyle(
-                TableStyle([
-                    ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.whitesmoke),
-                    ("FONTNAME", (0, 0), (-1, 0), bold_font),
-                    ("FONTNAME", (0, 1), (-1, -1), normal_font),
-                    ("FONTSIZE", (0, 0), (-1, -1), 8),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                    ("TOPPADDING", (0, 0), (-1, -1), 3),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                ])
+                TableStyle(
+                    [
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.whitesmoke),
+                        ("FONTNAME", (0, 0), (-1, 0), bold_font),
+                        ("FONTNAME", (0, 1), (-1, -1), normal_font),
+                        ("FONTSIZE", (0, 0), (-1, -1), 8),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ]
+                )
             )
 
             content.append(pdf_table)
             content.append(Spacer(1, 14))
 
         if INCLUDE_SUMMARY_TABLES:
-            content.append(
-                build_pdf_summary_table(
-                    source,
-                    available_width,
-                    header_cell_style,
-                    cell_style
-                )
-            )
+            content.append(build_pdf_summary_table(source, available_width, header_cell_style, cell_style))
             content.append(Spacer(1, 14))
 
     document.build(content)
-
     print("\nPDF created:", PDF_OUTPUT_FILE)
 
 
 def main() -> None:
-    global REPORT_TITLE, SHEET_NAME, FILE_TITLES, EXCEL_FILES
+    global REPORT_TITLE, SHEET_NAME, FILE_TITLES, EXCEL_FILES, SERVICE_INCIDENTS
 
     config = read_config()
-
     REPORT_TITLE = str(config["report_title"])
     SHEET_NAME = str(config["sheet_name"])
     FILE_TITLES = dict(config["file_titles"])
     EXCEL_FILES = list(config["excel_files"])
 
-    all_tables: List[Dict[str, object]] = []
+    # Incidents for the final tables of the Internal / Information Security blocks.
+    SERVICE_INCIDENTS = load_incidents(config["raw"], SHEET_NAME, SERVICE_CHECK_SHEETS) or {}
 
+    all_tables: List[Dict[str, object]] = []
     for file_path in find_excel_files():
         all_tables.extend(read_excel_file(file_path))
 
     print("\nTables collected:", len(all_tables))
-
     create_word(all_tables)
     create_pdf(all_tables)
-
-    # Export collected tables to database.xlsx
-    update_database(all_tables)
 
 
 if __name__ == "__main__":
