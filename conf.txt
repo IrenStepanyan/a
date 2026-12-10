@@ -13,3 +13,6 @@ FILE2_TITLE=•   Экономическая безопасность
 FILE3_PATH=C:\Users\irstepanyan\Desktop\Reporting\report-sofi\newExel\output\Result_rep.xlsx
 
 FILE3_TITLE=•   Информационная Безопасность
+
+SERVICE_CHECKS_PATH=T:/Security/Ծառայողական ստուգումներ.xlsx
+YEAR=2026
